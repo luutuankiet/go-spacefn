@@ -30,6 +30,8 @@ func handleInputEvents(ch chan inputEvents) {
 
 	// the state represents the fn state
 	state := 0 // 0 - normal state, 1 - fn pressed but no decision yet, 2 - fn bypass by repetition, 3 - remap mode
+	ctrlHeld := false  // virt LeftCtrl (phys LeftAlt after swap)
+	shiftHeld := false // virt Shift
 
 	for ie := range ch {
 		events := ie.events
@@ -60,7 +62,71 @@ func handleInputEvents(ch chan inputEvents) {
 				case evdev.KEY_CAPSLOCK:
 					ev.Code = evdev.KEY_TAB
 				}
-			} 
+
+				// Track virt modifier state (post-swap codes)
+				if ev.Code == evdev.KEY_LEFTCTRL {
+					if ev.Value == 1 {
+						ctrlHeld = true
+					} else if ev.Value == 0 {
+						ctrlHeld = false
+					}
+				}
+				if ev.Code == evdev.KEY_LEFTSHIFT || ev.Code == evdev.KEY_RIGHTSHIFT {
+					if ev.Value == 1 {
+						shiftHeld = true
+					} else if ev.Value == 0 {
+						shiftHeld = false
+					}
+				}
+			}
+
+			// spacefn + U / I -> Ctrl+Shift+Left / Ctrl+Shift+Right (highlight word).
+			// Hardcoded modifiers so the shortcut works without requiring user to also press shift+alt.
+			// Ctrl/Shift added only if not already held; restored to prior state after the arrow.
+			if (state == 1 || state == 3) && (key == evdev.KEY_U || key == evdev.KEY_I) {
+				if ev.Value == 1 {
+					target := uint16(evdev.KEY_LEFT)
+					if key == evdev.KEY_I {
+						target = uint16(evdev.KEY_RIGHT)
+					}
+					if !ctrlHeld {
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 1})
+					}
+					if !shiftHeld {
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTSHIFT, Value: 1})
+					}
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: target, Value: 1})
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: target, Value: 0})
+					if !shiftHeld {
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTSHIFT, Value: 0})
+					}
+					if !ctrlHeld {
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 0})
+					}
+					oe = append(oe, evdev.InputEvent{Type: evdev.SYN_REPORT})
+					state = 3
+				}
+				continue
+			}
+
+			// phys-Alt + Space + D -> Ctrl+Backspace (spacefn-gated, press-only).
+			// Strip shift so Ctrl+Shift+D bookmark-all-tabs in Firefox never leaks.
+			// Companion .inputrc/zshrc bindings map ^H to backward-kill-word for terminal parity.
+			if ctrlHeld && (state == 1 || state == 3) && key == evdev.KEY_D {
+				if ev.Value == 1 {
+					if shiftHeld {
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTSHIFT, Value: 0})
+					}
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_BACKSPACE, Value: 1})
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_BACKSPACE, Value: 0})
+					if shiftHeld {
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTSHIFT, Value: 1})
+					}
+					oe = append(oe, evdev.InputEvent{Type: evdev.SYN_REPORT})
+					state = 3
+				}
+				continue
+			}
 
 			// Existing fn key logic
 			switch {
