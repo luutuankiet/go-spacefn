@@ -38,7 +38,6 @@ func handleInputEvents(ch chan inputEvents) {
 	// key is swallowed while this is set, so apps never see a stray Alt.
 	altSuppressed := false
 	wTapped := false // phys-Alt+W press was consumed; swallow its repeat/release
-	jkHeld := map[int]uint16{} // phys J/K pressed under phys-Alt -> arrow code sent
 
 	for ie := range ch {
 		events := ie.events
@@ -128,48 +127,9 @@ func handleInputEvents(ch chan inputEvents) {
 				continue
 			}
 
-			// phys-Alt + J / K (no Space) -> Ctrl+Down / Ctrl+Up. Virt Ctrl is already
-			// held, so only the letter becomes an arrow; Shift passes through. This
-			// shadows Ctrl+J / Ctrl+K in apps. jkHeld remembers the arrow sent on press
-			// so repeats and the release always match it, even if Alt is let go first.
-			if key == evdev.KEY_J || key == evdev.KEY_K {
-				if code, ok := jkHeld[key]; ok && ev.Value != 1 {
-					ev.Code = code
-					if ev.Value == 0 {
-						delete(jkHeld, key)
-					}
-					oe = append(oe, ev)
-					continue
-				}
-				if ev.Value == 1 && ctrlHeld && !altHeld && state == 0 {
-					target := uint16(evdev.KEY_DOWN)
-					if key == evdev.KEY_K {
-						target = uint16(evdev.KEY_UP)
-					}
-					jkHeld[key] = target
-					ev.Code = target
-					oe = append(oe, ev)
-					continue
-				}
-			}
-
-			// phys-Alt + Space + J / K -> Ctrl+End / Ctrl+Home (bottom / top of document).
-			// Virt Ctrl is already held, so only the arrow is swapped for End/Home; Shift
-			// passes through and extends the selection. Ctrl+PageDown is avoided on purpose:
-			// in Firefox it switches to the next tab.
-			if ctrlHeld && !altHeld && (state == 1 || state == 3) && (key == evdev.KEY_J || key == evdev.KEY_K) {
-				if ev.Value == 1 {
-					target := uint16(evdev.KEY_END)
-					if key == evdev.KEY_K {
-						target = uint16(evdev.KEY_HOME)
-					}
-					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: target, Value: 1})
-					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: target, Value: 0})
-					oe = append(oe, evdev.InputEvent{Type: evdev.SYN_REPORT})
-					state = 3
-				}
-				continue
-			}
+			// No intercept for phys-Alt + Space + J / K: the Fn layer turns J/K into
+			// Down/Up while virt Ctrl is held, so apps get Ctrl+Down / Ctrl+Up.
+			// Bottom / top of document is phys-Alt + Space + O / Y (Ctrl+End / Ctrl+Home).
 
 			// phys-Ctrl + Space + H / L -> Home / End (start / end of line).
 			// Apps see phys Ctrl as Alt, and Alt+Left/Right is browser back/forward, so
