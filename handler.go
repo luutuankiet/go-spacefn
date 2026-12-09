@@ -32,6 +32,12 @@ func handleInputEvents(ch chan inputEvents) {
 	state := 0 // 0 - normal state, 1 - fn pressed but no decision yet, 2 - fn bypass by repetition, 3 - remap mode
 	ctrlHeld := false  // virt LeftCtrl (phys LeftAlt after swap)
 	shiftHeld := false // virt Shift
+	altHeld := false   // virt LeftAlt (phys LeftCtrl after swap)
+	// altSuppressed: we released virt Alt to the apps so a line-jump would not be
+	// read as Alt+Home (Firefox: go to home page). The user's real release of the
+	// key is swallowed while this is set, so apps never see a stray Alt.
+	altSuppressed := false
+	wTapped := false // phys-Alt+W press was consumed; swallow its repeat/release
 
 	for ie := range ch {
 		events := ie.events
@@ -78,6 +84,89 @@ func handleInputEvents(ch chan inputEvents) {
 						shiftHeld = false
 					}
 				}
+				if ev.Code == evdev.KEY_LEFTALT {
+					if ev.Value == 1 {
+						altHeld = true
+					} else if ev.Value == 0 {
+						altHeld = false
+					}
+					if altSuppressed {
+						if ev.Value == 0 {
+							altSuppressed = false
+						}
+						continue // apps already saw Alt released; drop the repeat/release
+					}
+				}
+			}
+
+			// phys-Alt + W -> Alt+W; phys-Alt + Shift + W -> Ctrl+W (close tab).
+			// Ctrl+W on a bare phys-Alt+W closed tabs too easily, and Ctrl+Shift+W
+			// closes the whole Firefox window. Works with or without Space held.
+			// wTapped remembers that we consumed the press, so its release and
+			// repeats are swallowed too and W never sticks down.
+			if key == evdev.KEY_W && (wTapped || (ctrlHeld && !altHeld && ev.Value == 1)) {
+				if ev.Value == 1 {
+					if shiftHeld {
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTSHIFT, Value: 0})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_W, Value: 1})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_W, Value: 0})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTSHIFT, Value: 1})
+					} else {
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 0})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTALT, Value: 1})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_W, Value: 1})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_W, Value: 0})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTALT, Value: 0})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 1})
+					}
+					oe = append(oe, evdev.InputEvent{Type: evdev.SYN_REPORT})
+					wTapped = true
+				} else if ev.Value == 0 {
+					wTapped = false
+				}
+				continue
+			}
+
+			// phys-Alt + Space + J / K -> Ctrl+End / Ctrl+Home (bottom / top of document).
+			// Virt Ctrl is already held, so only the arrow is swapped for End/Home; Shift
+			// passes through and extends the selection. Ctrl+PageDown is avoided on purpose:
+			// in Firefox it switches to the next tab.
+			if ctrlHeld && !altHeld && (state == 1 || state == 3) && (key == evdev.KEY_J || key == evdev.KEY_K) {
+				if ev.Value == 1 {
+					target := uint16(evdev.KEY_END)
+					if key == evdev.KEY_K {
+						target = uint16(evdev.KEY_HOME)
+					}
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: target, Value: 1})
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: target, Value: 0})
+					oe = append(oe, evdev.InputEvent{Type: evdev.SYN_REPORT})
+					state = 3
+				}
+				continue
+			}
+
+			// phys-Ctrl + Space + H / L -> Home / End (start / end of line).
+			// Apps see phys Ctrl as Alt, and Alt+Left/Right is browser back/forward, so
+			// Alt is released first. A Ctrl tap goes in before the release: an Alt press
+			// and release with nothing between them opens Firefox's menu bar.
+			if altHeld && !ctrlHeld && (state == 1 || state == 3) && (key == evdev.KEY_H || key == evdev.KEY_L) {
+				if ev.Value == 1 {
+					target := uint16(evdev.KEY_HOME)
+					if key == evdev.KEY_L {
+						target = uint16(evdev.KEY_END)
+					}
+					if !altSuppressed {
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 1})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 0})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTALT, Value: 0})
+						altSuppressed = true
+					}
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: target, Value: 1})
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: target, Value: 0})
+					oe = append(oe, evdev.InputEvent{Type: evdev.SYN_REPORT})
+					state = 3
+				}
+				continue
 			}
 
 			// spacefn + U / I -> Ctrl+Shift+Left / Ctrl+Shift+Right (highlight word).
@@ -147,9 +236,13 @@ func handleInputEvents(ch chan inputEvents) {
 				}
 			case state == 1 /* fn pressed but yet no decision */ && key == fnKey && ev.Value == 2 /* repeated */ :
 				{
-					oe = append(oe, evdev.InputEvent{Type: ev.Type, Code: ev.Code, Value: 1}) // append extra key press
-					oe = append(oe, evdev.InputEvent{Type: evdev.SYN_REPORT})                 // syn report
-					state = 2                                                                 // fn bypass by repetition
+					// Swallow Space autorepeat while undecided. This used to switch to
+					// bypass (state 2) and type a space, so holding Space longer than the
+					// kernel repeat delay (250 ms on this keyboard) before the layer key
+					// sent a plain h/j/k/l and skipped every Fn intercept. The space is
+					// still typed on release if no mapped key was used. Cost: holding
+					// Space no longer auto-repeats spaces.
+					continue
 				}
 			case state == 1 /* fn pressed but yet no decision */ && key != fnKey && ev.Value == 1 /* pressed */ :
 				{
