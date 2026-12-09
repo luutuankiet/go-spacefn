@@ -38,6 +38,7 @@ func handleInputEvents(ch chan inputEvents) {
 	// key is swallowed while this is set, so apps never see a stray Alt.
 	altSuppressed := false
 	wTapped := false // phys-Alt+W press was consumed; swallow its repeat/release
+	jkHeld := map[int]uint16{} // phys J/K pressed under phys-Alt -> arrow code sent
 
 	for ie := range ch {
 		events := ie.events
@@ -125,6 +126,31 @@ func handleInputEvents(ch chan inputEvents) {
 					wTapped = false
 				}
 				continue
+			}
+
+			// phys-Alt + J / K (no Space) -> Ctrl+Down / Ctrl+Up. Virt Ctrl is already
+			// held, so only the letter becomes an arrow; Shift passes through. This
+			// shadows Ctrl+J / Ctrl+K in apps. jkHeld remembers the arrow sent on press
+			// so repeats and the release always match it, even if Alt is let go first.
+			if key == evdev.KEY_J || key == evdev.KEY_K {
+				if code, ok := jkHeld[key]; ok && ev.Value != 1 {
+					ev.Code = code
+					if ev.Value == 0 {
+						delete(jkHeld, key)
+					}
+					oe = append(oe, ev)
+					continue
+				}
+				if ev.Value == 1 && ctrlHeld && !altHeld && state == 0 {
+					target := uint16(evdev.KEY_DOWN)
+					if key == evdev.KEY_K {
+						target = uint16(evdev.KEY_UP)
+					}
+					jkHeld[key] = target
+					ev.Code = target
+					oe = append(oe, ev)
+					continue
+				}
 			}
 
 			// phys-Alt + Space + J / K -> Ctrl+End / Ctrl+Home (bottom / top of document).
