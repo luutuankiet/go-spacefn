@@ -39,6 +39,7 @@ func handleInputEvents(ch chan inputEvents) {
 	// key is swallowed while this is set, so apps never see a stray Alt.
 	altSuppressed := false
 	wTapped := false // phys-Alt+W press was consumed; swallow its repeat/release
+	sTapped := false // phys-Ctrl+S press was consumed; swallow its repeat/release
 	// Search key tap/hold state (see the Search intercept below).
 	searchDown := false // Search held with no modifier: Super already sent to apps
 	searchUsed := false // another key went down while Search was held
@@ -168,6 +169,36 @@ func handleInputEvents(ch chan inputEvents) {
 					wTapped = true
 				} else if ev.Value == 0 {
 					wTapped = false
+				}
+				continue
+			}
+
+			// phys-Ctrl + S -> Ctrl+Shift+S, the area-screenshot hotkey in
+			// ~/.xbindkeysrc (macOS-style, one hand). Apps see phys Ctrl as Alt, so
+			// Alt is released first with a Ctrl tap in front of it: a bare Alt press
+			// and release opens Firefox's menu bar. Normal layer only.
+			if key == evdev.KEY_S && (sTapped || (altHeld && !ctrlHeld && state == 0 && ev.Value == 1)) {
+				if ev.Value == 1 {
+					if !altSuppressed {
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 1})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 0})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTALT, Value: 0})
+						altSuppressed = true
+					}
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 1})
+					if !shiftHeld {
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTSHIFT, Value: 1})
+					}
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_S, Value: 1})
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_S, Value: 0})
+					if !shiftHeld {
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTSHIFT, Value: 0})
+					}
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 0})
+					oe = append(oe, evdev.InputEvent{Type: evdev.SYN_REPORT})
+					sTapped = true
+				} else if ev.Value == 0 {
+					sTapped = false
 				}
 				continue
 			}
