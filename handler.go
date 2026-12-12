@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"syscall"
+	"time"
 
 	evdev "github.com/egorse/golang-evdev"
 	"github.com/egorse/uinput"
@@ -38,6 +39,11 @@ func handleInputEvents(ch chan inputEvents) {
 	// key is swallowed while this is set, so apps never see a stray Alt.
 	altSuppressed := false
 	wTapped := false // phys-Alt+W press was consumed; swallow its repeat/release
+	// Search key tap/hold state (see the Search intercept below).
+	searchDown := false // Search held with no modifier: Super already sent to apps
+	searchUsed := false // another key went down while Search was held
+	searchAt := time.Time{}
+	searchAsTab := false // Search pressed with a modifier held: plain Tab until release
 
 	for ie := range ch {
 		events := ie.events
@@ -65,8 +71,8 @@ func handleInputEvents(ch chan inputEvents) {
 					ev.Code = evdev.KEY_LEFTALT
 				case evdev.KEY_TAB:
 					ev.Code = evdev.KEY_LEFTSHIFT
-				case evdev.KEY_CAPSLOCK:
-					ev.Code = evdev.KEY_TAB
+				// The Search key (where Caps Lock usually sits) sends KEY_LEFTMETA, not
+				// KEY_CAPSLOCK; its Tab mapping is the tap/hold intercept further down.
 				}
 
 				// Track virt modifier state (post-swap codes)
@@ -97,6 +103,45 @@ func handleInputEvents(ch chan inputEvents) {
 						continue // apps already saw Alt released; drop the repeat/release
 					}
 				}
+			}
+
+			// Search key: tap = Tab, hold = Super.
+			// Super is still needed for Super+drag window move/resize (Openbox) and
+			// Super+0-9 desktops (LXQt), so Super goes down at once and Tab is sent on
+			// release only when Search was tapped alone, under 300 ms. A drag or a
+			// chord takes longer or presses a key, so it never leaves a stray Tab.
+			// With Ctrl/Alt/Shift already held it is a plain Tab (Shift+Tab, Ctrl+Tab,
+			// Alt+Tab) with normal repeat; no Super is sent, so Alt+Tab cycling is
+			// not interrupted.
+			if key == evdev.KEY_LEFTMETA {
+				switch {
+				case ev.Value == 1 && (ctrlHeld || altHeld || shiftHeld):
+					searchAsTab = true
+					ev.Code = evdev.KEY_TAB
+					oe = append(oe, ev)
+				case searchAsTab:
+					ev.Code = evdev.KEY_TAB
+					oe = append(oe, ev)
+					if ev.Value == 0 {
+						searchAsTab = false
+					}
+				case ev.Value == 1:
+					searchDown, searchUsed, searchAt = true, false, time.Now()
+					oe = append(oe, ev)
+				case ev.Value == 0:
+					oe = append(oe, ev)
+					if searchDown && !searchUsed && time.Since(searchAt) < 300*time.Millisecond {
+						oe = append(oe, evdev.InputEvent{Type: evdev.SYN_REPORT})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_TAB, Value: 1})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_TAB, Value: 0})
+						oe = append(oe, evdev.InputEvent{Type: evdev.SYN_REPORT})
+					}
+					searchDown = false
+				}
+				continue // Super autorepeat (value 2) is dropped
+			}
+			if searchDown && int(ev.Type) == evdev.EV_KEY && ev.Value == 1 {
+				searchUsed = true
 			}
 
 			// phys-Alt + W -> Alt+W; phys-Alt + Shift + W -> Ctrl+W (close tab).
