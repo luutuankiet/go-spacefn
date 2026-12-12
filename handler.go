@@ -229,19 +229,46 @@ func handleInputEvents(ch chan inputEvents) {
 				continue
 			}
 
-			// phys-Alt + Space + D -> Ctrl+Backspace (spacefn-gated, press-only).
-			// Strip shift so Ctrl+Shift+D bookmark-all-tabs in Firefox never leaks.
-			// Companion .inputrc/zshrc bindings map ^H to backward-kill-word for terminal parity.
-			if ctrlHeld && (state == 1 || state == 3) && key == evdev.KEY_D {
+			// phys-Alt + Space + D -> Alt+Backspace (delete word, spacefn-gated, press-only).
+			// Alt+Backspace reaches terminals as ESC DEL, which every shell binds to
+			// backward-kill-word by default, so it also works over SSH with no remote
+			// config (same bytes as Mac Option+Delete). Virt Ctrl is let go around it
+			// and restored; Shift is stripped so no Shift chord leaks into Firefox.
+			if ctrlHeld && !altHeld && (state == 1 || state == 3) && key == evdev.KEY_D {
 				if ev.Value == 1 {
 					if shiftHeld {
 						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTSHIFT, Value: 0})
 					}
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 0})
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTALT, Value: 1})
 					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_BACKSPACE, Value: 1})
 					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_BACKSPACE, Value: 0})
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTALT, Value: 0})
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 1})
 					if shiftHeld {
 						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTSHIFT, Value: 1})
 					}
+					oe = append(oe, evdev.InputEvent{Type: evdev.SYN_REPORT})
+					state = 3
+				}
+				continue
+			}
+
+			// phys-Ctrl + Space + D -> Ctrl+Backspace (the old phys-Alt chord, swapped).
+			// Apps see phys Ctrl as Alt, so Alt is released first, behind a Ctrl tap,
+			// exactly like the Home/End macro above (a bare Alt tap opens Firefox's menu bar).
+			if altHeld && !ctrlHeld && (state == 1 || state == 3) && key == evdev.KEY_D {
+				if ev.Value == 1 {
+					if !altSuppressed {
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 1})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 0})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTALT, Value: 0})
+						altSuppressed = true
+					}
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 1})
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_BACKSPACE, Value: 1})
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_BACKSPACE, Value: 0})
+					oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 0})
 					oe = append(oe, evdev.InputEvent{Type: evdev.SYN_REPORT})
 					state = 3
 				}
