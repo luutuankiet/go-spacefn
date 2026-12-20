@@ -33,7 +33,7 @@ func handleInputEvents(ch chan inputEvents) {
 	state := 0 // 0 - normal state, 1 - fn pressed but no decision yet, 2 - fn bypass by repetition, 3 - remap mode
 	ctrlHeld := false  // virt LeftCtrl (phys LeftAlt after swap)
 	shiftHeld := false // virt Shift
-	altHeld := false   // virt LeftAlt (phys LeftCtrl after swap)
+	altHeld := false   // virt LeftAlt (built-in phys LeftCtrl, external phys Win)
 	// altSuppressed: we released virt Alt to the apps so a line-jump would not be
 	// read as Alt+Home (Firefox: go to home page). The user's real release of the
 	// key is swallowed while this is set, so apps never see a stray Alt.
@@ -45,9 +45,14 @@ func handleInputEvents(ch chan inputEvents) {
 	searchUsed := false // another key went down while Search was held
 	searchAt := time.Time{}
 	searchAsTab := false // Search pressed with a modifier held: plain Tab until release
+	topRowAs := map[int]int{} // built-in F6-F10 currently down -> code sent for it
 
 	for ie := range ch {
 		events := ie.events
+		// External keyboards get the same macros as the built-in one, keyed on the
+		// virtual Ctrl/Alt state. Only the modifier remap below and the Search
+		// tap/hold intercept differ (see the switch and the !ext gate).
+		ext := ie.external
 
 		if monitor {
 			for _, ev := range events {
@@ -64,14 +69,24 @@ func handleInputEvents(ch chan inputEvents) {
 			if int(ev.Type) == evdev.EV_KEY {
 				key = int(ev.Code)
 
-				// Swap LeftAlt and LeftCtrl directly
-				switch ev.Code {
-				case evdev.KEY_LEFTALT:
+				// Modifier remap. Both keyboards: LeftAlt -> Ctrl, Tab -> Shift.
+				// Built-in: LeftCtrl -> Alt (a plain swap).
+				// External: Win -> Alt, Caps Lock -> Tab, LeftCtrl -> RightCtrl: a
+				// plain Ctrl that no macro reads, and that cannot clear ctrlHeld
+				// while LeftAlt is still down. The external keyboard sends no Super.
+				switch {
+				case ev.Code == evdev.KEY_LEFTALT:
 					ev.Code = evdev.KEY_LEFTCTRL
-				case evdev.KEY_LEFTCTRL:
+				case ev.Code == evdev.KEY_LEFTCTRL && ext:
+					ev.Code = evdev.KEY_RIGHTCTRL
+				case ev.Code == evdev.KEY_LEFTCTRL:
 					ev.Code = evdev.KEY_LEFTALT
-				case evdev.KEY_TAB:
+				case ev.Code == evdev.KEY_TAB:
 					ev.Code = evdev.KEY_LEFTSHIFT
+				case ext && ev.Code == evdev.KEY_LEFTMETA:
+					ev.Code = evdev.KEY_LEFTALT
+				case ext && ev.Code == evdev.KEY_CAPSLOCK:
+					ev.Code = evdev.KEY_TAB
 				// The Search key (where Caps Lock usually sits) sends KEY_LEFTMETA, not
 				// KEY_CAPSLOCK; its Tab mapping is the tap/hold intercept further down.
 				}
@@ -114,7 +129,7 @@ func handleInputEvents(ch chan inputEvents) {
 			// With Ctrl/Alt/Shift already held it is a plain Tab (Shift+Tab, Ctrl+Tab,
 			// Alt+Tab) with normal repeat; no Super is sent, so Alt+Tab cycling is
 			// not interrupted.
-			if key == evdev.KEY_LEFTMETA {
+			if !ext && key == evdev.KEY_LEFTMETA {
 				switch {
 				case ev.Value == 1 && (ctrlHeld || altHeld || shiftHeld):
 					searchAsTab = true
@@ -206,6 +221,65 @@ func handleInputEvents(ch chan inputEvents) {
 			// No intercept for phys-Alt + Space + J / K: the Fn layer turns J/K into
 			// Down/Up while virt Ctrl is held, so apps get Ctrl+Down / Ctrl+Up.
 			// Bottom / top of document is phys-Alt + Space + O / Y (Ctrl+End / Ctrl+Home).
+
+			// External keyboard only: the word and line chords trade places, so the
+			// word actions sit under the thumb on Win.
+			//   Win (virt Alt)  + Space + H / L -> Ctrl+Left / Right (word jump)
+			//   Win (virt Alt)  + Space + D     -> Alt+Backspace (delete word, ESC DEL)
+			//   Alt (virt Ctrl) + Space + H / L -> Home / End
+			//   Alt (virt Ctrl) + Space + D     -> Ctrl+Backspace (delete word)
+			// Press-only, like every macro. A Win word jump releases Alt behind a
+			// Ctrl tap (altSuppressed), the same trick as the built-in Home/End.
+			if ext && (state == 1 || state == 3) && (ctrlHeld != altHeld) &&
+				(key == evdev.KEY_H || key == evdev.KEY_L || key == evdev.KEY_D) {
+				if ev.Value == 1 {
+					tap := func(code int) {
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: uint16(code), Value: 1})
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: uint16(code), Value: 0})
+					}
+					arrow := evdev.KEY_LEFT
+					line := evdev.KEY_HOME
+					if key == evdev.KEY_L {
+						arrow = evdev.KEY_RIGHT
+						line = evdev.KEY_END
+					}
+					if shiftHeld && key == evdev.KEY_D {
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTSHIFT, Value: 0})
+					}
+					switch {
+					case altHeld && key == evdev.KEY_D:
+						// Alt+Backspace; Alt may already be released by a word jump.
+						if altSuppressed {
+							oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTALT, Value: 1})
+						}
+						tap(evdev.KEY_BACKSPACE)
+						if altSuppressed {
+							oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTALT, Value: 0})
+						}
+					case altHeld:
+						if !altSuppressed {
+							tap(evdev.KEY_LEFTCTRL)
+							oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTALT, Value: 0})
+							altSuppressed = true
+						}
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 1})
+						tap(arrow)
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 0})
+					case key == evdev.KEY_D:
+						tap(evdev.KEY_BACKSPACE) // Ctrl is held: Ctrl+Backspace
+					default:
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 0})
+						tap(line)
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTCTRL, Value: 1})
+					}
+					if shiftHeld && key == evdev.KEY_D {
+						oe = append(oe, evdev.InputEvent{Type: evdev.EV_KEY, Code: evdev.KEY_LEFTSHIFT, Value: 1})
+					}
+					oe = append(oe, evdev.InputEvent{Type: evdev.SYN_REPORT})
+					state = 3
+				}
+				continue
+			}
 
 			// phys-Ctrl + Space + H / L -> Home / End (start / end of line).
 			// Apps see phys Ctrl as Alt, and Alt+Left/Right is browser back/forward, so
@@ -304,6 +378,32 @@ func handleInputEvents(ch chan inputEvents) {
 					state = 3
 				}
 				continue
+			}
+
+			// Built-in top row F6-F10 -> brightness / mute / volume, like ChromeOS
+			// (the keys are printed that way but reach X as plain F-keys). Space +
+			// the key still sends the real F-key (identity entries in keymap.go).
+			// topRowAs remembers what each press became so its release matches,
+			// even if Space went down or up in between.
+			if !ext && key >= evdev.KEY_F6 && key <= evdev.KEY_F10 {
+				if ev.Value == 1 {
+					out := key
+					if state == 0 {
+						out = topRowMedia[key]
+					}
+					topRowAs[key] = out
+				}
+				if out, held := topRowAs[key]; held && out != key {
+					ev.Code = uint16(out)
+					if ev.Value == 0 {
+						delete(topRowAs, key)
+					}
+					oe = append(oe, ev)
+					continue
+				}
+				if ev.Value == 0 {
+					delete(topRowAs, key)
+				}
 			}
 
 			// Existing fn key logic

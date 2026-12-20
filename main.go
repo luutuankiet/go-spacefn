@@ -9,7 +9,17 @@ import (
 	evdev "github.com/egorse/golang-evdev"
 )
 
-var device_glob = "/dev/input/event3"
+var device_glob = "/dev/input/event*"
+
+// Every keyboard gets the macros and the Space-Fn layer. The modifier remap
+// differs: built-in swaps LeftCtrl/LeftAlt and has Search tap->Tab; any other
+// keyboard is external, where LeftAlt->Ctrl, Win->Alt, LeftCtrl->RightCtrl
+// (plain Ctrl), Caps Lock->Tab (see the switch in handler.go), and the
+// Space+H/L/D word and line chords are swapped between Win and Alt.
+// Tab->Shift on both.
+const internalName = "AT Translated Set 2 keyboard"
+const virtualName = "go-spacefn" // our own uinput device; grabbing it would loop
+
 var monitor = false
 var fnKey = evdev.KEY_SPACE
 var keyMap = keyMap1
@@ -34,61 +44,105 @@ func main() {
 		handleInputEvents(ch)
 	}()
 
-	// would be true after 1st success
-	// this would allows to separate potential permissions issues
-	// or just missing device
+	// Hotplug: rescan every 2 s and open keyboards not seen yet.
+	// opened: grabbed and being read. skipped: looked at, not a keyboard we want.
+	// A path that disappears is forgotten, so a device that reuses it is examined again.
+	var mu sync.Mutex
+	opened := map[string]bool{}
+	skipped := map[string]bool{}
+
 	for {
-		// List all devices matching glob
-		devices, err := evdev.ListInputDevices(device_glob)
-		if !ok && err != nil {
-			log.Fatal(err)
+		paths, err := evdev.ListInputDevicePaths(device_glob)
+		if err != nil {
+			log.Printf("list %s: %v", device_glob, err)
 		}
-		if !ok && len(devices) == 0 {
-			// You might have to run as sudo or being in proper group (i.e. input)
-			log.Fatal("no input devices opened!!! permissions issues?")
-		}
-		ok = true
-		if len(devices) == 0 {
-			time.Sleep(2 * time.Second)
-			continue
+		present := map[string]bool{}
+		for _, p := range paths {
+			present[p] = true
 		}
 
-		var wg2 sync.WaitGroup
-		for _, dev := range devices {
-			if !hasKeyboardCapabilities(dev) {
-				dev.File.Close()
+		mu.Lock()
+		for p := range skipped {
+			if !present[p] {
+				delete(skipped, p)
+			}
+		}
+		for _, path := range paths {
+			if opened[path] || skipped[path] {
 				continue
 			}
-			log.Printf("using %s, %s", dev.Fn, dev.Name)
+			dev, err := evdev.Open(path)
+			if err != nil {
+				skipped[path] = true
+				continue
+			}
+			external, use := classify(dev)
+			if !use {
+				dev.File.Close()
+				skipped[path] = true
+				continue
+			}
+			if err := dev.Grab(); err != nil {
+				log.Printf("cannot grab %s, %s: %v", dev.Fn, dev.Name, err)
+				dev.File.Close()
+				skipped[path] = true
+				continue
+			}
+			log.Printf("using %s, %s (external=%v)", dev.Fn, dev.Name, external)
+			opened[path] = true
+			ok = true
 
-			wg2.Add(1)
-			// Next goroutines will push all input events to channel to be handled
-			go func(dev *evdev.InputDevice) {
-				defer wg2.Done()
-
-				err := dev.Grab()
-				if err != nil {
-					log.Fatalf("cannot grab exclusively %s, %s: %v", dev.Fn, dev.Name, err)
-				}
-				defer dev.Release()
-
+			// Push this device's events to the handler until it goes away.
+			go func(dev *evdev.InputDevice, external bool) {
+				defer func() {
+					dev.Release()
+					dev.File.Close()
+					mu.Lock()
+					delete(opened, dev.Fn)
+					mu.Unlock()
+				}()
 				for {
 					events, err := dev.Read()
 					if err != nil {
-						log.Printf("error read %s, %s: %v", dev.Fn, dev.Name, err)
+						log.Printf("closed %s, %s: %v", dev.Fn, dev.Name, err)
 						return
 					}
-
-					ie := inputEvents{dev, events}
-					ch <- ie
+					ch <- inputEvents{dev, events, external}
 				}
-			}(dev)
+			}(dev, external)
 		}
-		wg2.Wait()
-	}
+		mu.Unlock()
 
-	close(ch)
-	wg1.Wait()
+		if !ok {
+			// You might have to run as sudo or being in proper group (i.e. input)
+			log.Fatal("no keyboard opened on first scan!!! permissions issues?")
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+// classify decides whether to grab dev, and whether it is the external kind.
+// Media-key and power-button devices are skipped: they carry no Space key,
+// so the Fn layer has nothing to do with them and grabbing them gains nothing.
+func classify(dev *evdev.InputDevice) (external bool, use bool) {
+	if dev.Name == internalName {
+		return false, true
+	}
+	if dev.Name == virtualName || !hasKeyboardCapabilities(dev) {
+		return false, false
+	}
+	// Capabilities, not CapabilitiesFlat: golang-evdev v0.5.0 never fills the flat map.
+	for capType, codes := range dev.Capabilities {
+		if capType.Type != evdev.EV_KEY {
+			continue
+		}
+		for _, c := range codes {
+			if c.Code == evdev.KEY_SPACE {
+				return true, true
+			}
+		}
+	}
+	return false, false
 }
 
 // The hasKeyboardCapabilities return true, if the device has keyboard capabilities
@@ -125,6 +179,7 @@ func hasKeyboardCapabilities(dev *evdev.InputDevice) bool {
 }
 
 type inputEvents struct {
-	dev    *evdev.InputDevice
-	events []evdev.InputEvent
+	dev      *evdev.InputDevice
+	events   []evdev.InputEvent
+	external bool // keys as labelled; Space-Fn layer only (see classify)
 }

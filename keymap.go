@@ -29,6 +29,14 @@ var keyMap1 = map[int]int{
 	// evdev.KEY_VOLUMEDOWN: evdev.KEY_F9,
 	// evdev.KEY_VOLUMEUP: evdev.KEY_F10,
 
+	// Space + F6-F10 -> the real F-key. Without Space, the built-in top row
+	// sends brightness / volume (topRowMedia, applied in handler.go).
+	evdev.KEY_F6:  evdev.KEY_F6,
+	evdev.KEY_F7:  evdev.KEY_F7,
+	evdev.KEY_F8:  evdev.KEY_F8,
+	evdev.KEY_F9:  evdev.KEY_F9,
+	evdev.KEY_F10: evdev.KEY_F10,
+
 	// Esc and `
 	evdev.KEY_N:   evdev.KEY_GRAVE,
 	evdev.KEY_M:   evdev.KEY_SLASH,
@@ -39,4 +47,13 @@ var keyMap1 = map[int]int{
 	evdev.KEY_B: evdev.KEY_ENTER,
 	// evdev.KEY_LEFTCTRL: evdev.KEY_LEFTALT,
 	// evdev.KEY_LEFTALT: evdev.KEY_LEFTCTRL,
+}
+
+// Built-in Chromebook top row, as printed on the keys.
+var topRowMedia = map[int]int{
+	evdev.KEY_F6:  evdev.KEY_BRIGHTNESSDOWN,
+	evdev.KEY_F7:  evdev.KEY_BRIGHTNESSUP,
+	evdev.KEY_F8:  evdev.KEY_MUTE,
+	evdev.KEY_F9:  evdev.KEY_VOLUMEDOWN,
+	evdev.KEY_F10: evdev.KEY_VOLUMEUP,
 }
